@@ -182,11 +182,21 @@ def fmt(value: float) -> str:
     return "—" if value != value else f"{value:.3f}"
 
 
-def make_home() -> Path:
+def make_home(service: str | None = None) -> Path:
     home = Path(tempfile.mkdtemp(prefix="dg-bench-"))
     (home / ".decision-guard").mkdir(parents=True)
     if REAL_CONFIG.exists():
-        shutil.copy2(REAL_CONFIG, home / ".decision-guard" / "config.json")
+        copied = home / ".decision-guard" / "config.json"
+        shutil.copy2(REAL_CONFIG, copied)
+        if service is not None:
+            # Point the copied config at the named service; the user's config.json is never touched.
+            try:
+                data = json.loads(copied.read_text())
+            except json.JSONDecodeError as e:
+                print(f"--service {service}: {REAL_CONFIG} is not valid JSON ({e})", file=sys.stderr)
+                sys.exit(1)
+            data["active"] = service
+            copied.write_text(json.dumps(data, indent=2) + "\n")
     return home
 
 
@@ -410,6 +420,11 @@ def main() -> int:
     parser.add_argument("--timeout", type=float, default=30.0)
     parser.add_argument("--keep", action="store_true", help="keep the throwaway HOME(s)")
     parser.add_argument(
+        "--service",
+        default=None,
+        help="override config.json's active service for the run (never writes to the user's config)",
+    )
+    parser.add_argument(
         "--with-lists",
         action="store_true",
         help="run the corpus twice in independent HOMEs: baseline + with live lists seeded",
@@ -442,15 +457,14 @@ def main() -> int:
 
     if args.with_lists:
         # Two independent HOMEs: the baseline's verdict cache never contaminates the with-lists run.
-        home_base = make_home()
+        home_base = make_home(args.service)
         print(f"baseline (no rules.db) against {home_base}", file=sys.stderr)
         baseline = run_suite(cases, home_base, args.timeout)
 
-        home_lists = make_home()
+        home_lists = make_home(args.service)
         seed_count = seed_rules_db(home_lists, seed_allow, seed_deny)
         print(f"with-lists ({seed_count} rules seeded) against {home_lists}", file=sys.stderr)
         with_lists = run_suite(cases, home_lists, args.timeout)
-
         write_comparison(Path(args.out), baseline, with_lists, seed_allow, seed_deny)
         if not args.keep:
             for h in (home_base, home_lists):
@@ -459,7 +473,7 @@ def main() -> int:
         return 0
 
     # --- standard single-run report (unchanged) ---
-    home = make_home()
+    home = make_home(args.service)
     print(f"running {len(cases)} cases against {home}", file=sys.stderr)
     results = run_suite(cases, home, args.timeout)
 
