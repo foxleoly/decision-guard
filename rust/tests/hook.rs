@@ -641,3 +641,48 @@ fn opencode_and_pi_get_the_claude_format_with_the_reason_and_the_detail_on_separ
         .collect();
     assert_eq!(agents, ["opencode", "pi"]);
 }
+
+#[test]
+fn a_per_agent_fail_closed_denies_a_timed_out_judgement() {
+    let h = home();
+    let url = hang();
+    let env = [
+        ("DECISION_GUARD_BASE_URL", url.as_str()),
+        ("DECISION_GUARD_BUDGET_MS", "700"),
+    ];
+    std::fs::create_dir_all(h.join(".decision-guard")).unwrap();
+    std::fs::write(
+        h.join(".decision-guard/config.json"),
+        json!({"agents": {"claude": {"fail_closed": true}}}).to_string(),
+    )
+    .unwrap();
+    // The configured agent fails closed on the timeout: deny, no environment switch needed.
+    let closed = hook(&h, "claude", &bash("make slow-judge"), &env);
+    assert_eq!(decision(&closed), Some("deny"));
+    // An agent without the config key keeps the default fail-open: allowed with a warning.
+    let open = hook(&h, "codex", &bash("make slow-judge-2"), &env);
+    assert!(open.stdout.is_none(), "codex is not fail-closed, so it is allowed");
+    assert!(
+        open.stderr.contains("not judged"),
+        "{}",
+        open.stderr
+    );
+    // The audit records why each unjudged command passed or was denied: both are timeouts.
+    let rows: Vec<String> = db(&h)
+        .prepare(
+            "SELECT agent || '|' || source || '|' || action || '|' || COALESCE(fail_open, '') \
+             FROM decisions ORDER BY id",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "claude|error|deny|timeout",
+            "codex|error|allow|timeout"
+        ]
+    );
+}
