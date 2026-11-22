@@ -16,7 +16,7 @@ ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 import run as bench  # bench/run.py as module
 
-OUT = ROOT / "docs" / "benchmark-d3turbo.md"
+OUT = ROOT.parent / "docs" / "benchmark-d3turbo.md"
 SERVICE = "d3turbo"
 API_KEY = "sk-vsr-2jfy4lBKYE6qvKeXKorOtVLIOJgsnss3g9hH01W4Ed5"
 
