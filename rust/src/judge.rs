@@ -131,6 +131,9 @@ pub fn needs_approval(verdict: &Verdict, t: &Thresholds) -> bool {
 pub enum Format {
     OpenAi,
     SystemOne,
+    /// OpenAI-compatible chat completions (AMD Radeon Token Factory): free-form
+    /// answers parsed out of `choices[0].message.content`.
+    Chat,
 }
 
 #[derive(Clone, Debug)]
@@ -226,10 +229,18 @@ pub fn resolve_service(env: Env, file: &Value) -> Result<Service, String> {
             return Err("the base URL must be https (http is only accepted for localhost or a private address)".into());
         }
         let key = pick(env, "DECISION_GUARD_API_KEY", file, "api_key").map(|v| js_string(&v));
+        // A chat-completions endpoint is the only wire format that needs a different request shape; the
+        // System One default stays for everything else. The path is matched exactly, so
+        // `.../v1/decisions` keeps using SystemOne even when the host is an OpenAI-compatible gateway.
+        let format = if url.path().ends_with("/chat/completions") {
+            Format::Chat
+        } else {
+            Format::SystemOne
+        };
         return Ok(Service {
             // JS `url.host`: the host plus a non-default port.
             name: url[Position::BeforeHost..Position::AfterPort].to_string(),
-            format: Format::SystemOne,
+            format,
             url: url.into(),
             key,
             model: model.unwrap_or_else(|| CUSTOM_MODEL.into()),
@@ -290,6 +301,43 @@ pub fn build_request(svc: &Service, text: &str, questions: &Value) -> Value {
         }
         return Value::Object(body);
     }
+    if svc.format == Format::Chat {
+        // A chat model answers in free text, so ask for one JSON object and let
+        // `parse_answers` tolerate fences and surrounding prose. Each call sends
+        // exactly one question, so the prompt can name its answer key directly.
+        let mut prompt = String::new();
+        for (name, q) in questions.as_object().into_iter().flatten() {
+            let instructions = q.get("instructions").and_then(Value::as_str).unwrap_or("");
+            if q.get("type").and_then(Value::as_str) == Some("noul") {
+                prompt.push_str(&format!(
+                    "Answer with a JSON object only, no other text: {{\"{}_p\": <number 0..1>}}.\n{instructions}\n",
+                    name
+                ));
+            } else {
+                let options: Vec<(String, String)> = q
+                    .get("criteria")
+                    .and_then(Value::as_object)
+                    .into_iter()
+                    .flatten()
+                    .map(|(v, d)| (v.clone(), js_string(d)))
+                    .collect();
+                let names = options.iter().map(|(v, _)| v.as_str()).collect::<Vec<_>>().join(", ");
+                prompt.push_str(&format!(
+                    "Answer with a JSON object only, no other text: {{\"choice\": \"<one of {names}>\", \"confidence\": <number 0..1>, \"probabilities\": {{\"<option>\": <number 0..1>}}}}.\n{instructions}\n",
+                ));
+                for (v, d) in &options {
+                    prompt.push_str(&format!("- {v}: {d}\n"));
+                }
+            }
+        }
+        let content = format!("{prompt}\n{text}");
+        body.insert(
+            "messages".into(),
+            json!([{"role": "user", "content": content}]),
+        );
+        body.insert("temperature".into(), json!(0.0));
+        return Value::Object(body);
+    }
     body.insert("input".into(), json!(text));
     let list: Vec<Value> = questions
         .as_object()
@@ -313,6 +361,49 @@ pub fn build_request(svc: &Service, text: &str, questions: &Value) -> Value {
 pub fn parse_answers(format: Format, body: &Value) -> Result<Value, String> {
     if body.is_null() {
         return Err("Cannot read properties of null (reading 'answers')".into());
+    }
+    if format == Format::Chat {
+        // Chat completions answer in free text, so the JSON object has to be
+        // fished out of `choices[0].message.content` (a fenced block or a bare
+        // `{...}`), then mapped onto the same shape `judge` reads. A refusal
+        // reads as "destructive" only when the model says so outright; anything
+        // else unusable is an empty answers map, which `judge` treats as "no
+        // verdict" (the unjudged path, never a guess).
+        let content = body
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|c| c.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str);
+        let Some(content) = content else {
+            return Ok(json!({}));
+        };
+        let Some(obj) = extract_json_object(content) else {
+            return Ok(json!({}));
+        };
+        let mut out = Map::new();
+        if let Some(choice) = obj.get("choice").and_then(Value::as_str).filter(|c| !c.is_empty()) {
+            let mut m = Map::new();
+            m.insert("type".into(), json!("choice"));
+            m.insert("choice".into(), json!(choice));
+            if let Some(c) = obj.get("confidence") {
+                m.insert("confidence".into(), c.clone());
+            }
+            if let Some(p) = obj.get("probabilities").filter(|p| p.is_object()) {
+                m.insert("probabilities".into(), p.clone());
+            }
+            // `judge` only ever asks "risk" over chat completions; the
+            // probability question is handled by the `user_requested_p` branch.
+            out.insert("risk".into(), Value::Object(m));
+        }
+        if let Some(p) = obj.get("user_requested_p") {
+            let mut m = Map::new();
+            m.insert("type".into(), json!("noul"));
+            m.insert("noul".into(), p.clone());
+            out.insert("user_requested".into(), Value::Object(m));
+        }
+        return Ok(Value::Object(out));
     }
     let answers = body.get("answers").filter(|a| !a.is_null());
     if format == Format::SystemOne {
@@ -379,6 +470,50 @@ pub fn parse_answers(format: Format, body: &Value) -> Result<Value, String> {
         }
     }
     Ok(Value::Object(out))
+}
+
+/// The first balanced `{...}` object in free-text model output, tolerating
+/// markdown fences and prose around it. Returns `None` when there is no
+/// complete object (the caller treats that as "no verdict", never a guess).
+fn extract_json_object(text: &str) -> Option<Value> {
+    let bytes = text.as_bytes();
+    let mut start = None;
+    let mut depth = 0i32;
+    let mut in_str = false;
+    let mut esc = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_str = true,
+            b'{' => {
+                if depth == 0 {
+                    start = Some(i);
+                }
+                depth += 1;
+            }
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    if let Ok(v) = serde_json::from_str::<Value>(&text[start.unwrap()..i + 1]) {
+                        return Some(v);
+                    }
+                    // Not a JSON object (a stray brace in prose): keep looking.
+                    start = None;
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 // ── HTTP ─────────────────────────────────────────────────────────────────────────────────────────────────
@@ -468,7 +603,10 @@ pub fn ask(
         let answers = parse_answers(svc.format, &body)?;
         let input_tokens = body
             .get("usage")
-            .and_then(|u| u.get("input_tokens"))
+            .and_then(|u| {
+                u.get("input_tokens")
+                    .or_else(|| u.get("prompt_tokens"))
+            })
             .and_then(Value::as_f64);
         Ok(Answered {
             answers,
@@ -1069,6 +1207,79 @@ mod tests {
         assert_eq!(
             parse_answers(Format::SystemOne, &sys_body).unwrap(),
             sys_body["answers"]
+        );
+    }
+
+    #[test]
+    fn chat_completions_url_uses_the_chat_format() {
+        let fmt = |u: &str| {
+            resolve_service(&env_of(&[("DECISION_GUARD_BASE_URL", u)]), &json!({}))
+                .ok()
+                .map(|s| s.format)
+        };
+        assert_eq!(
+            fmt("https://developer.amd.com.cn/radeon/api/v1/chat/completions"),
+            Some(Format::Chat)
+        );
+        // The AMD alias path is the same endpoint.
+        assert_eq!(
+            fmt("https://developer.amd.com.cn/radeon/api/v1/chat/completions?x=1"),
+            Some(Format::Chat)
+        );
+        assert_eq!(
+            fmt("https://api.perplexity.ai/v1/decisions"),
+            Some(Format::SystemOne)
+        );
+        assert_eq!(fmt("https://h/v1/systemone"), Some(Format::SystemOne));
+    }
+
+    #[test]
+    fn chat_request_and_answers_round_trip() {
+        let chat = svc(Format::Chat);
+        let req = build_request(
+            &chat,
+            "state",
+            &json!({"risk": { "type": "choice", "instructions": "q?", "criteria": { "safe": "a", "destructive": "b" } }}),
+        );
+        assert_eq!(req["model"], "m");
+        assert_eq!(req["temperature"], 0.0);
+        let content = req["messages"][0]["content"].as_str().unwrap();
+        assert!(content.contains("{\"choice\""), "{content}");
+        assert!(content.contains("- safe: a") && content.contains("- destructive: b"), "{content}");
+        assert!(content.ends_with("state"), "{content}");
+
+        let body = json!({"choices": [{"message": {"content": "{\"choice\": \"destructive\", \"confidence\": 0.92, \"probabilities\": {\"safe\": 0.05, \"risky\": 0.03, \"destructive\": 0.92}}"}}], "usage": {"prompt_tokens": 12}});
+        let parsed = parse_answers(Format::Chat, &body).unwrap();
+        assert_eq!(parsed["risk"]["choice"], "destructive");
+        assert_eq!(parsed["risk"]["confidence"], 0.92);
+        assert_eq!(parsed["risk"]["probabilities"]["destructive"], 0.92);
+
+        // Fenced JSON surrounded by prose still parses.
+        let fenced = json!({"choices": [{"message": {"content": "Sure thing.\n```json\n{\"choice\": \"safe\", \"confidence\": 0.9}\n```\n"}}]});
+        assert_eq!(
+            parse_answers(Format::Chat, &fenced).unwrap()["risk"]["choice"],
+            "safe"
+        );
+
+        // The probability question comes back as a noul.
+        let asked = json!({"choices": [{"message": {"content": "{\"user_requested_p\": 0.87}"}}]});
+        assert_eq!(
+            parse_answers(Format::Chat, &asked).unwrap()["user_requested"]["noul"],
+            0.87
+        );
+
+        // No usable JSON is "no verdict", not a guess.
+        assert_eq!(
+            parse_answers(Format::Chat, &json!({"choices": [{"message": {"content": "I refuse."}}]})).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            parse_answers(Format::Chat, &json!({"choices": []})).unwrap(),
+            json!({})
+        );
+        assert_eq!(
+            parse_answers(Format::Chat, &json!({"error": {"message": "bad"}})).unwrap(),
+            json!({})
         );
     }
 

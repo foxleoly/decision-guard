@@ -805,7 +805,11 @@ fn status(db_file: &Path) -> Value {
         Err(error) => json!({ "error": error }),
         Ok(s) => json!({
             "name": s.name,
-            "format": match s.format { Format::OpenAi => "openai", Format::SystemOne => "systemone" },
+            "format": match s.format {
+                Format::OpenAi => "openai",
+                Format::SystemOne => "systemone",
+                Format::Chat => "chat",
+            },
             "url": s.url,
             "model": s.model,
             "timeout_ms": num(s.timeout),

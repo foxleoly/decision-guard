@@ -332,9 +332,35 @@ Environment variables win over `config.json`. Use the file for agents started fr
 The request is `POST <base_url>` with `{"model", "state", "questions": {...}}` and the answer is `{"answers": {...}}`.
 TypeSafe Jev (`https://api.typesafe.ai/v1/systemone`), Perplexity (`https://api.perplexity.ai/v1/decisions`) and local
 servers such as Ollama, llama.cpp and SGLang use this format; the list at
-[awesome-decision-models](https://github.com/AnotiaWang/awesome-decision-models) shows more. Only OpenAI and the
-System One format are implemented. OpenAI and a local Ollama with `nimble` have been called for real; other servers
-are covered by tests against a stand-in server, so try your own endpoint once before relying on it.
+[awesome-decision-models](https://github.com/AnotiaWang/awesome-decision-models) shows more.
+
+A `base_url` ending in `/chat/completions` instead uses the OpenAI-compatible chat format
+(`{"model", "messages", "temperature": 0}` in, `choices[0].message.content` out, the JSON answer
+fished out of the free text). Chat answers carry no calibrated probabilities, so a reply without a
+parseable JSON object counts as "no verdict" (unjudged), never a guess; the `ask_p`/`user_p`
+thresholds then fall back to the label.
+
+AMD Radeon Token Factory has three decision models (`Clef`, `d3`, `d3-flash`); they speak the
+System One format on `/v1/systemone`, not chat completions, so they need no special format:
+```json
+{
+  "services": {
+    "amd": {
+      "base_url": "https://developer.amd.com.cn/radeon/api/v1/systemone",
+      "api_key": "rc-...",
+      "model": "d3-flash"
+    }
+  },
+  "active": "amd"
+}
+```
+The key goes in the service entry (or `DECISION_GUARD_API_KEY`), never in the URL. Text models on
+the same platform (DeepSeek-V4-Flash and friends) use the chat format instead, with
+`https://developer.amd.com.cn/radeon/api/v1/chat/completions`.
+
+Only OpenAI, the System One format and chat completions are implemented. OpenAI, a local Ollama with
+`nimble` and AMD's `d3-flash` have been called for real; other servers are covered by tests against a
+stand-in server, so try your own endpoint once before relying on it.
 
 **The base URL must be `https`.** Plain `http` is accepted only for `localhost` and private addresses, because anything
 else would send your commands in the clear and let a third party forge the verdict. A rejected URL counts as "no service".
